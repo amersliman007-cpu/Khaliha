@@ -8,13 +8,89 @@ on:
       request:
         description: Change request received from Telegram
         required: true
+        type: string
+      update_id:
+        description: Telegram update id
+        required: false
+        default: ""
+        type: string
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: telegram-agent-${{ github.event.client_payload.update_id || inputs.update_id || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  BASE_BRANCH: main
 
 jobs:
-  apply:
+  guard:
+    name: Branch guard
     runs-on: ubuntu-latest
+    steps:
+      - name: Refuse protected branches
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.ref }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$PR_BASE" != "main" ]; then
+              echo "::error::pull requests must target main, got '$PR_BASE'"
+              exit 1
+            fi
+            case "$PR_HEAD" in
+              main | master)
+                echo "::error::pull request head must not be a protected branch"
+                exit 1
+                ;;
+            esac
+          fi
+          echo "branch guard passed"
+
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install validation dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Repository validation (syntax, JSON/YAML, paths, policy)
+        run: python scripts/validate_repo.py
+
+      - name: Ledger tests (debits = credits)
+        run: node --test tests/*.test.mjs
+
+      - name: Agent guard tests (pull requests only)
+        run: python -m unittest discover -s tests -t . -p "test_*.py"
+
+  open-pr:
+    name: Open pull request
+    needs: [guard, validate]
+    if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,8 +101,74 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Apply request
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install validation dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Create branch, run gates, push branch, open pull request
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           TELEGRAM_REQUEST: ${{ github.event.client_payload.text || inputs.request }}
-        run: python agent.py --request "$TELEGRAM_REQUEST"
+          TELEGRAM_UPDATE_ID: ${{ github.event.client_payload.update_id || inputs.update_id }}
+        run: |
+          set -eu
+          if [ -z "${TELEGRAM_REQUEST:-}" ]; then
+            echo "::error::empty Telegram change request"
+            exit 1
+          fi
+          python agent.py \
+            --request "$TELEGRAM_REQUEST" \
+            --update-id "$TELEGRAM_UPDATE_ID" \
+            --base "$BASE_BRANCH" \
+            --repo "$GITHUB_REPOSITORY"
+
+  pr-gates:
+    name: PR gates
+    needs: [guard, validate]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify pull request description
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -eu
+          printf '%s' "$PR_BODY" > pr-body.md
+          for section in "## Summary" "## Verification"; do
+            if ! grep -qF "$section" pr-body.md; then
+              echo "::error::pull request body is missing '$section'"
+              exit 1
+            fi
+          done
+
+      - name: Scan diff for credentials
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -eu
+          if git diff "origin/$BASE_REF...HEAD" \
+            | grep -nE '(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{16,}|[0-9]{8,10}:[A-Za-z0-9_-]{30,})'; then
+            echo "::error::possible credential in pull request diff"
+            exit 1
+          fi
+
+      - name: Flag protected policy files
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -eu
+          changed="$(git diff --name-only "origin/$BASE_REF...HEAD")"
+          for file in .openhands/microagents/repo.md .github/workflows/telegram-agent.yml agent.py; do
+            if printf '%s\n' "$changed" | grep -qx "$file"; then
+              echo "::notice::$file changed - requires maintainer review"
+            fi
+          done
