@@ -1,0 +1,19 @@
+name = "khaliha"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+GITHUB_REPO = "amersliman007-cpu/Khaliha"
+TELEGRAM_BOT_USERNAME = "KhalihaBot"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "khaliha"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[ai]
+binding = "AI"
+
+[observability]
+enabled = true

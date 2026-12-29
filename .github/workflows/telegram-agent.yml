@@ -1,0 +1,32 @@
+name: Telegram Agent
+
+on:
+  repository_dispatch:
+    types: [telegram_update]
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Change request received from Telegram
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Apply request
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_REQUEST: ${{ github.event.client_payload.text || inputs.request }}
+        run: python agent.py --request "$TELEGRAM_REQUEST"
